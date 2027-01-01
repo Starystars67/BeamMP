@@ -6,7 +6,7 @@ name: Lint
 on:
   pull_request:
   push:
-    branches: [development]
+    branches: [development, ci/lint-checks]
 
 permissions:
   contents: read
