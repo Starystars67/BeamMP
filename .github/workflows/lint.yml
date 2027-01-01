@@ -52,7 +52,10 @@ jobs:
         env:
           # On a PR, HEAD is GitHub's merge commit, so HEAD^1 is the exact base it was merged with.
           BASE_REV: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
-        run: git worktree add --detach "$RUNNER_TEMP/base" "$BASE_REV"
+        run: |
+          # After a force-push or on a new branch the old commit is not there: compare with the parent.
+          git cat-file -e "$BASE_REV^{commit}" 2>/dev/null || BASE_REV=HEAD^1
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_REV"
 
       - name: Lint (new findings only)
         run: python3 .github/ci/ratchet.py . "$RUNNER_TEMP/base"
