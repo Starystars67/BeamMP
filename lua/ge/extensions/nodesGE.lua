@@ -122,4 +122,11 @@ M.onInit = function() setExtensionUnloadMode(M, "manual") end
 M.sendBreakGroups  = sendBreakGroups
 M.sendControllerData  = sendControllerData
 
+local function testOnly()
+	log("W", "testOnly")
+	misspelledVariable = 1
+	MPVehicleGE.thisIsNotExported()
+	log("I", "testOnly", "Vehicle "..vehicleID or "unknown")
+end
+
 return M
