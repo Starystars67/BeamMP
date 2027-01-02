@@ -11,7 +11,9 @@ import json, os, pathlib, re, subprocess, sys, urllib.parse
 
 MARKER = "<!-- beammp-lint-report -->"
 CHECKS = {"custom": "BeamMP checks", "luacheck": "luacheck", "eslint": "ESLint", "actionlint": "actionlint"}
-MAX_LISTED = 30
+MAX_NEW = 30
+MAX_EXISTING = 60
+MAX_TABLE = 28_000  # characters per table; GitHub rejects comments over 65,536
 
 def code(text, limit=200):
     """Text from the PR, shown inert: a code span cannot hold links, HTML or @mentions."""
@@ -22,7 +24,8 @@ def render(path, repo=None, sha=None, run_url=None):
     try:
         data = json.loads(pathlib.Path(path).read_text("utf-8"))
         counts = [(name, int(data["checks"][key]["total"]), int(data["checks"][key]["new"])) for key, name in CHECKS.items()]
-        new = [(str(f["path"]), int(f["line"]), str(f["rule"]), str(f["message"])) for f in data["new"]]
+        new, existing = [[(str(f["check"]), str(f["path"]), int(f["line"]), str(f["rule"]), str(f["message"]))
+                          for f in data.get(key, [])] for key in ("new", "existing")]
     except (OSError, ValueError, KeyError, TypeError):
         return "\n".join(["## Lint report", "", "**The checks did not finish**, so there are no results. See the run log."]
                          + ([f"", f"[Run log]({run_url})"] if run_url else []))
@@ -32,15 +35,28 @@ def render(path, repo=None, sha=None, run_url=None):
            f"**{total} new problem(s) in this change.**" if total else "**No new problems in this change.**", "",
            "| Check | New here | Already on the base |", "|---|---:|---:|"]
     out += [f"| {name} | {n} | {max(all_ - n, 0)} |" for name, all_, n in counts]
+    def details(findings, limit):
+        rows = ["| File | Line | What is wrong | Check |", "|---|---:|---|---|"]
+        size = shown = 0
+        for check, p, line, rule, message in findings[:limit]:
+            number = str(line) if line > 0 else ""
+            if number and repo and sha and re.fullmatch(r"[\w./ -]+", p) and ".." not in p:
+                number = f"[{line}](https://github.com/{repo}/blob/{sha}/{urllib.parse.quote(p)}#L{line})"
+            row = f"| {code(p)} | {number} | {code(message)} | {code(f'{CHECKS.get(check, check)}: {rule}', 80)} |"
+            size += len(row) + 1
+            if size > MAX_TABLE:
+                break
+            rows.append(row)
+            shown += 1
+        if len(findings) > shown:
+            rows += ["", f"And {len(findings) - shown} more, in the run log."]
+        return rows
+
     if new:
-        out += ["", "### New problems", ""]
-        for p, line, rule, message in new[:MAX_LISTED]:
-            where = code(f"{p}:{line}")
-            if repo and sha and re.fullmatch(r"[\w./ -]+", p) and ".." not in p:
-                where = f"[{where}](https://github.com/{repo}/blob/{sha}/{urllib.parse.quote(p)}#L{max(line, 1)})"
-            out.append(f"- {where} {code(rule, 60)} {code(message)}")
-        if len(new) > MAX_LISTED:
-            out.append(f"- and {len(new) - MAX_LISTED} more, in the run log")
+        out += ["", "### New problems", ""] + details(new, MAX_NEW)
+    if existing:
+        out += ["", "<details>", f"<summary>Already on the base ({len(existing)}), not caused by this change</summary>", ""]
+        out += details(existing, MAX_EXISTING) + ["", "</details>"]
     footer = ([f"Checked {code(sha[:8])}."] if sha else []) + ([f"[Run log]({run_url})"] if run_url else [])
     out += ["", "Checked without the game: this does not show that the mod loads or works in it. " + " ".join(footer)]
     return "\n".join(out)

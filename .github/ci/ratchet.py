@@ -49,7 +49,7 @@ def actionlint(tree):
         yield e["filepath"].replace("\\", "/"), e["line"], e["kind"], e["message"]
 
 total = 0
-results = {"checks": {}, "new": []}
+results = {"checks": {}, "new": [], "existing": []}
 for check in (custom, luacheck, eslint, actionlint):
     old = collections.Counter((p, rule, msg) for p, _, rule, msg in check(base)) if base else collections.Counter()
     now = list(check(head))
@@ -57,6 +57,7 @@ for check in (custom, luacheck, eslint, actionlint):
     for p, line, rule, msg in now:
         if old[(p, rule, msg)]:
             old[(p, rule, msg)] -= 1
+            results["existing"].append({"check": check.__name__, "path": p, "line": line, "rule": rule, "message": msg})
         else:
             new.append((p, line, rule, msg))
     print(f"{check.__name__}: {len(now)} finding(s), {len(new)} new")
@@ -65,7 +66,7 @@ for check in (custom, luacheck, eslint, actionlint):
         print(f"  {p}:{line}: [{rule}] {msg}")
     total += len(new)
     results["checks"][check.__name__] = {"total": len(now), "new": len(new)}
-    results["new"] += [{"path": p, "line": line, "rule": rule, "message": msg} for p, line, rule, msg in new]
+    results["new"] += [{"check": check.__name__, "path": p, "line": line, "rule": rule, "message": msg} for p, line, rule, msg in new]
 if os.environ.get("LINT_FINDINGS"):
     pathlib.Path(os.environ["LINT_FINDINGS"]).write_text(json.dumps(results), "utf-8")
 sys.exit(1 if total else 0)
