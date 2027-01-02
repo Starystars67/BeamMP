@@ -2,8 +2,9 @@ import js from "@eslint/js";
 import vue from "eslint-plugin-vue";
 import globals from "globals";
 
-// Names the game's UI runtime injects. No game files needed: ESLint does not resolve "@/..." imports.
-const game = Object.fromEntries(["bngApi", "bngVue", "lua", "vueRouter", "angular", "beamng", "StreamsManager"].map(n => [n, "readonly"]));
+// Names the game's UI runtime injects, plus DOMPurify, which the mod loads itself from ui/lib.
+// No game files needed: ESLint does not resolve "@/..." imports.
+const game = Object.fromEntries(["bngApi", "bngVue", "lua", "vueRouter", "angular", "beamng", "StreamsManager", "DOMPurify"].map(n => [n, "readonly"]));
 
 export default [
   { ignores: ["ui/lib/**"] },
