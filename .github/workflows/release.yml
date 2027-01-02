@@ -5,7 +5,7 @@ on:
       - created
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-latst
     steps:
     - name: Check out the code
       if: ${{ github.event.release.prerelease == false }}
