@@ -283,7 +283,7 @@ end
 -- We use this to restore core module defintions
 local function onExtensionUnloaded() -- restore functions back to their default values
 	--registerCoreModule = original_registerCoreModule and original_registerCoreModule
-	if core_repository then core_repository.modUnsubscribe = original_Unsubscribe and original_Unsubscribe end
+	if core_repository and original_Unsubscribe then core_repository.modUnsubscribe = original_Unsubscribe end
 end
 
 --- This is used to ensure the cleanup of the mods from the mod manager is done at the end of the session.

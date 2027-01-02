@@ -22,6 +22,10 @@ local TCPLauncherSocket
 local launcherConnected = false
 local isConnecting = false
 local socketPartialData
+local connectRetryTimer = 0
+local connectingFor = 0 -- seconds the current socket has been trying to connect
+local recvState = MPNetworkHelpers.newReceiveState()
+local sendState = MPNetworkHelpers.newSendState()
 
 --[[ Format
 	["eventname"] = table
@@ -44,6 +48,9 @@ local function connectToLauncher()
 		isConnecting = true
 		socketPartialData = nil
 		if not TCPLauncherSocket then
+			MPNetworkHelpers.resetReceive(recvState)
+			MPNetworkHelpers.resetSend(sendState)
+			connectingFor = 0
 			TCPLauncherSocket = socket.tcp()
 			TCPLauncherSocket:setoption("keepalive", true)
 			TCPLauncherSocket:settimeout(0) -- Set timeout to 0 to avoid freezing
@@ -67,59 +74,61 @@ local function disconnectLauncher()
 	isConnecting = false
 	socketPartialData = nil
 	connectRetryTimer = 0
+	MPNetworkHelpers.resetReceive(recvState)
+	MPNetworkHelpers.resetSend(sendState)
 end
 
+
+--- Push queued data to the Launcher without waiting. What does not fit stays queued for a later frame.
+local function flushSend()
+	if not TCPLauncherSocket then return end
+
+	local bytes, error = MPNetworkHelpers.flush(TCPLauncherSocket, sendState)
+
+	if bytes > 0 then
+		if not launcherConnected then launcherConnected = true isConnecting = false end
+		if MPDebug then MPDebug.packetSent(bytes) end
+	end
+
+	if not error then return end
+
+	if error == 'timeout' then
+		if not sendState.stalled then
+			sendState.stalled = true
+			log('W', 'sendData', 'The launcher is not taking data, queueing')
+		end
+		return
+	end
+
+	MPNetworkHelpers.resetSend(sendState)
+	if error == "Socket is not connected" then
+		-- tcp handshake still in progress; keep isConnecting=true and let onUpdate retry
+		return
+	end
+	isConnecting = false
+	log('E', 'sendData', 'Socket error: '..error)
+	if error == "closed" then
+		if launcherConnected then log('W', 'sendData', 'Lost launcher connection!') end
+		launcherConnected = false
+		TCPLauncherSocket = nil
+	end
+end
 
 --- Send given packet to the Server, over the Launcher.
 -- @tparam string s The packet to be sent to the Launcher/server.
 -- @usage MPGameNetwork.sendData(`<data>`)
-local function sendData(data) -- TODO currently the socket keeps retrying indefinitely if timed out, this freezes the game if the launcher is frozen, breaking the loop with offset the header and break the connection, we could maybe buffer data and try again next frame?
+local function sendData(data)
 	-- if not connected return
 	if not TCPLauncherSocket then return end
 	local header = ffi.string(ffi.new("uint32_t[?]", 4, #data), 4)
 	sendStringBuff:reset():put(header,data)
 	local packet = sendStringBuff:tostring()
 
-	local retries = 1
+	local queued = MPNetworkHelpers.queuePacket(sendState, packet)
+	flushSend()
 
-	local bytes, error, index = TCPLauncherSocket:send(packet)
-
-	if error == 'timeout' then
-		while (retries > 0 and error) do
-			isConnecting = false
-			log('E', 'sendData', 'Socket error: '..error)
-			if error == "timeout" then
-				log('W', 'sendData', 'Stopped at index: '..index..' while trying to send '..#packet..' bytes of data. retries:' .. retries)
-				packet = string.sub(packet, index + 1)
-
-				bytes, error, index = TCPLauncherSocket:send(packet)
-			end
-		end
-	end
-
-	if error then
-		if error == "Socket is not connected" then
-			-- tcp handshake still in progress; keep isConnecting=true and let onUpdate retry
-			return
-		end
-		isConnecting = false
-		log('E', 'sendData', 'Socket error: '..error)
-		if error == "closed" and launcherConnected then
-			log('W', 'sendData', 'Lost launcher connection!')
-			launcherConnected = false
-			TCPLauncherSocket = nil
-		elseif error == "closed" then
-			TCPLauncherSocket = nil
-		else
-			log('W', 'sendData', 'Stopped at index: '..index..' while trying to send '..#packet..' bytes of data.')
-		end
-		return
-	else
-		if not launcherConnected then launcherConnected = true isConnecting = false end
-		if settings.getValue("showDebugOutput") then
-			log('M', 'sendData', 'Sending Data ('..bytes..'): '..data)
-		end
-		if MPDebug then MPDebug.packetSent(bytes) end
+	if queued and settings.getValue("showDebugOutput") then
+		log('M', 'sendData', 'Sending Data ('..#packet..'): '..data)
 	end
 end
 
@@ -444,28 +453,21 @@ local HandleNetwork = {
 
 
 local heartbeatTimer = 0
-local connectRetryTimer = 0
-
-local recvState = {
-	-- 'ready': ready to receive a new packet, data is contained within `data` if any
-	-- 'partial': `partialData` contains data, we're missing `missing` bytes
-	-- 'error': errorneous state
-	state = 'ready',
-	data = "",
-	missing = 0,
-}
 
 --- Tries to receive data from the Launcher every tick from the gameengine and handles the launcher <-> game heartbeat.
 -- @tparam integer dt delta time
 -- @usage INTERNAL ONLY / GAME SPECIFIC
 local function onUpdate(dt)
+	if sendState.size > 0 then flushSend() end
 	--====================================================== DATA RECEIVE ======================================================
 	if launcherConnected then
 		if TCPLauncherSocket ~= nop then
 			while(true) do
 				recvState = MPNetworkHelpers.receive(TCPLauncherSocket, recvState)
 				if recvState.state == 'error' then
-					-- error! :(
+					-- the launcher ends the session when this socket drops, so close up; the next join starts clean
+					log('W', 'onUpdate', 'Lost launcher connection!')
+					disconnectLauncher()
 					break
 				end
 				if recvState.state ~= 'ready' then
@@ -485,7 +487,11 @@ local function onUpdate(dt)
 				-- break it up into code + data
 				local code = string.sub(received, 1, 1)
 				local data = string.sub(received, 2)
-				HandleNetwork[code](data)
+				if not HandleNetwork[code] then
+					log('E', 'onUpdate', 'Received unknown packet ([' .. code .. '] ' .. #received .. ')')
+				else
+					HandleNetwork[code](data)
+				end
 
 				if MPDebug then MPDebug.packetReceived(#received) end
 			end
@@ -498,7 +504,13 @@ local function onUpdate(dt)
 	-- retry proxy connection while handshake is still completing
 	if isConnecting and not launcherConnected and TCPLauncherSocket then
 		connectRetryTimer = connectRetryTimer + dt
-		if connectRetryTimer >= 0.25 then
+		connectingFor = connectingFor + dt
+		if connectingFor >= 5 then
+			-- a refused connection never errors on Windows, it only stays "not connected": start over
+			TCPLauncherSocket:close()
+			TCPLauncherSocket = nil
+			connectToLauncher()
+		elseif connectRetryTimer >= 0.25 then
 			connectRetryTimer = 0
 			M.send('A')
 		end

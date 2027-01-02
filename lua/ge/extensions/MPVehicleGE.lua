@@ -1828,7 +1828,7 @@ local function onVehicleSwitched(oldGameVehicleID, newGameVehicleID)
 	extensions.core_vehicle_partmgmt.savedefault = core_vehicle_partmgmnt_savedefault_overwrite
 	extensions.gameplay_garageMode.start = gameplay_garageMode_start_overwrite
 	if MPCoreNetwork.isMPSession() then
-		log('I', "onVehicleSwitched", "Vehicle switched from "..oldGameVehicleID or "unknown".." to "..newGameVehicleID or "unknown")
+		log('I', "onVehicleSwitched", "Vehicle switched from "..tostring(oldGameVehicleID or "unknown").." to "..tostring(newGameVehicleID or "unknown"))
 
 		if newGameVehicleID and newGameVehicleID > -1 then
 			local skipOthers = settings.getValue("skipOtherPlayersVehicles", false)
@@ -2042,8 +2042,9 @@ local function onServerVehicleEdited(serverID, data)
 	local owner = vehicles[serverID]:getOwner()
 	if not owner.vehicles.IDs[serverID] then owner:addVehicle(vehicles[serverID]) end
 
-	local saveVehicleRot = players_vehicle_configs[serverID].rot
-	local saveVehiclePos = players_vehicle_configs[serverID].pos
+	local previousConfig = players_vehicle_configs[serverID] or {}
+	local saveVehicleRot = previousConfig.rot
+	local saveVehiclePos = previousConfig.pos
 
 	players_vehicle_configs[serverID] = decodedData
 	players_vehicle_configs[serverID].pos = saveVehiclePos
@@ -2135,7 +2136,7 @@ end
 
 local function onServerVehicleCoupled(serverVehicleID, data)
 	local vehicle = getVehicleByServerID(serverVehicleID) -- Get game ID
-	if not vehicle.isLocal then
+	if vehicle and not vehicle.isLocal then
 		local veh = getObjectByID(vehicle.gameVehicleID)
 		if veh then
 			veh:queueLuaCommand("if couplerVE then couplerVE.toggleCouplerState(mime.unb64(\'".. MPHelpers.b64encode(data) .."\')) end")
@@ -2297,7 +2298,7 @@ local function spawnDefaultRequest()
 	if currentVehicle then
 		local gameVehicleID = currentVehicle:getID()
 		local vehicle = getVehicleByGameID(gameVehicleID)
-		if vehicle.isLocal then
+		if vehicle and vehicle.isLocal then
 			return original_replaceVehicle(defaultConfig and defaultConfig.model or core_vehicles.defaultVehicleModel, defaultConfig and {config = 'settings/default.pc', licenseText = defaultConfig.licenseName} or {})
 		else
 			return original_spawnNewVehicle(defaultConfig and defaultConfig.model or core_vehicles.defaultVehicleModel, defaultConfig and {config = 'settings/default.pc', licenseText = defaultConfig.licenseName} or {})
@@ -2447,22 +2448,6 @@ local function groundmarkerFollowPlayer(targetName, dontfollow)
 	end
 end
 
-local function teleportVehToPlayer(targetName)
-	local activeVehicle = getPlayerVehicle(0)
-
-	if activeVehicle then
-		for serverVehicleID, vehicle in pairs(vehicles) do
-			if vehicle.ownerName == targetName then
-				spawn.safeTeleport(activeVehicle, vehicle.position, vehicle.rotation, false)
-				return
-			end
-		end
-	else
-		log('W', "teleportVehToPlayer", "no active vehicle found, teleporting camera instead")
-		focusCameraOnPlayer(targetName)
-	end
-end
-
 local function focusCameraOnPlayer(targetName)
 	local activeVehicle = getPlayerVehicle(0)
 	local activeVehicleID = activeVehicle and activeVehicle:getID() or nil
@@ -2479,6 +2464,22 @@ local function focusCameraOnPlayer(targetName)
 				return
 			end
 		end
+	end
+end
+
+local function teleportVehToPlayer(targetName)
+	local activeVehicle = getPlayerVehicle(0)
+
+	if activeVehicle then
+		for serverVehicleID, vehicle in pairs(vehicles) do
+			if vehicle.ownerName == targetName then
+				spawn.safeTeleport(activeVehicle, vehicle.position, vehicle.rotation, false)
+				return
+			end
+		end
+	else
+		log('W', "teleportVehToPlayer", "no active vehicle found, teleporting camera instead")
+		focusCameraOnPlayer(targetName)
 	end
 end
 

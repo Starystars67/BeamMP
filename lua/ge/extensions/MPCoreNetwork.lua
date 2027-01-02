@@ -26,6 +26,9 @@ local launcherConnected = false
 local isConnecting = false
 local proxyPort = ""
 local socketPartialData
+local recvState = MPNetworkHelpers.newReceiveState()
+local sendState = MPNetworkHelpers.newSendState()
+local connectingFor = 0 -- seconds the current socket has been trying to connect
 local launcherVersion = "" -- used only for the server list
 local modVersion = "4.23.2" -- the mod version
 -- server
@@ -69,58 +72,66 @@ local reconnectAttempt = 0
 -- VV============= LAUNCHER RELATED =============VV
 
 
+--- Drop the launcher socket, so that onUpdate opens a new one
+local function connectionLost()
+	isConnecting = false
+	if launcherConnected then
+		log('W', 'connectionLost', 'Lost launcher connection!')
+		guihooks.trigger('onBeamMPLauncherConnectionLost')
+		launcherConnected = false
+		authResult = {}
+		guihooks.trigger("onBeamMPAuthReceived", authResult)
+		loggedIn = false
+	end
+	if TCPLauncherSocket ~= nop then TCPLauncherSocket:close() end
+	TCPLauncherSocket = nop
+	MPNetworkHelpers.resetReceive(recvState)
+	MPNetworkHelpers.resetSend(sendState)
+end
+
+--- Push queued data to the Launcher without waiting. What does not fit stays queued for a later frame.
+local function flushSend()
+	if TCPLauncherSocket == nop then return end
+
+	local bytes, error = MPNetworkHelpers.flush(TCPLauncherSocket, sendState)
+
+	if error == 'timeout' then
+		if not sendState.stalled then
+			sendState.stalled = true
+			log('W', 'send', 'The launcher is not taking data, queueing')
+		end
+	elseif error == "Socket is not connected" then
+		-- tcp handshake still in progress; keep isConnecting=true and let onUpdate retry
+		MPNetworkHelpers.resetSend(sendState)
+		return
+	elseif error then
+		log('E', 'send', 'Socket error: '..error)
+		MPNetworkHelpers.resetSend(sendState)
+		if error == "closed" then
+			connectionLost() -- also covers a socket that died before we finished connecting
+		else
+			isConnecting = false
+		end
+		return
+	end
+
+	if bytes > 0 and not launcherConnected then launcherConnected = true isConnecting = false onLauncherConnected() end
+end
+
 --- Sends data through a TCP socket
 -- @param s string containing the data to send to the launcher
-local function send(data) -- TODO currently the socket keeps retrying indefinitely if timed out, this freezes the game if the launcher is frozen, breaking the loop with offset the header and break the connection, we could maybe buffer data and try again next frame?
+local function send(data)
 	if TCPLauncherSocket == nop then return end
 
 	local header = ffi.string(ffi.new("uint32_t[?]", 4, #data), 4)
 	sendStringBuff:reset():put(header,data)
 	local packet = sendStringBuff:tostring()
 
-	local retries = 1
+	local queued = MPNetworkHelpers.queuePacket(sendState, packet)
+	flushSend()
 
-	local bytes, error, index = TCPLauncherSocket:send(packet)
-
-	if error == 'timeout' then
-		while (retries > 0 and error) do
-			isConnecting = false
-			log('E', 'sendData', 'Socket error: '..error)
-			if error == "timeout" then
-				log('W', 'sendData', 'Stopped at index: '..index..' while trying to send '..#packet..' bytes of data. retries:' .. retries)
-				packet = string.sub(packet, index + 1)
-
-				bytes, error, index = TCPLauncherSocket:send(packet)
-			end
-		end
-	end
-
-	if error then
-		if error == "Socket is not connected" then
-			-- tcp handshake still in progress; keep isConnecting=true and let onUpdate retry
-			return
-		end
-		isConnecting = false
-		log('E', 'send', 'Socket error: '..error)
-		if error == "closed" and launcherConnected then
-			log('W', 'send', 'Lost launcher connection!')
-			if launcherConnected then guihooks.trigger('onBeamMPLauncherConnectionLost') end
-			launcherConnected = false
-			TCPLauncherSocket = nop
-			authResult = {}
-			guihooks.trigger("onBeamMPAuthReceived", authResult)
-			loggedIn = false
-		elseif error == "closed" then
-			-- socket died before we finished connecting, force new socket next attempt
-			TCPLauncherSocket = nop
-		else
-			log('E', 'send', 'Stopped at index: '..index..' while trying to send '..#data..' bytes of data.')
-		end
-	else
-		if not launcherConnected then launcherConnected = true isConnecting = false onLauncherConnected() end
-
-		if not settings.getValue("showDebugOutput") then return end
-		log('M', 'send', 'Sending Data ('..bytes..'): '..data)
+	if queued and settings.getValue("showDebugOutput") then
+		log('M', 'send', 'Sending Data ('..#packet..'): '..data)
 	end
 end
 
@@ -133,6 +144,9 @@ local function connectToLauncher(silent)
 	if not silent then log('W', 'connectToLauncher', "connectToLauncher called! Current connection status: "..tostring(launcherConnected)) end
 	if not launcherConnected then
 		if TCPLauncherSocket == nop then
+			MPNetworkHelpers.resetReceive(recvState)
+			MPNetworkHelpers.resetSend(sendState)
+			connectingFor = 0
 			TCPLauncherSocket = socket.tcp()
 			TCPLauncherSocket:setoption("keepalive", true) -- keepalive to avoid connection closing too quickly
 			TCPLauncherSocket:settimeout(0) -- set timeout to 0 to avoid freezing
@@ -154,6 +168,7 @@ local function disconnectLauncher(reconnect)
 	if launcherConnected then
 		log('W', 'disconnectLauncher', "Disconnecting from launcher")
 		TCPLauncherSocket:close()
+		TCPLauncherSocket = nop
 		launcherConnected = false
 		isGoingMpSession = false
 		socketPartialData = nil
@@ -420,6 +435,15 @@ end
 
 --- Handles the login result received from the launcher.
 -- @param params string The JSON-encoded login results.
+-- requests to the launcher's proxy run on the main thread: give up rather than stall the game for long
+local function proxyRequest(request)
+	local previous = http.TIMEOUT
+	http.TIMEOUT = 3
+	local r, code, headers = http.request(request)
+	http.TIMEOUT = previous
+	return r, code, headers
+end
+
 local function loginReceived(params)
 	--log('M', 'loginReceived', 'Logging result received')
 	local result = jsonDecode(params)
@@ -437,7 +461,7 @@ local function loginReceived(params)
 	authResult.role = authResult.role or "USER"
 	if authResult.username then
 		local res = {}; 
-		local r, code, headers = http.request{
+		local r, code, headers = proxyRequest{
 			url = "http://localhost:".. proxyPort .."/avatar/"..authResult.username, 
 			sink = ltn12.sink.table(res)
 		}; 
@@ -461,7 +485,7 @@ end
 -- Enable making a http request on demand
 local function makeRequest (e, p, r)
 	local res = {}; 
-	local _, code, headers = http.request{
+	local _, code, headers = proxyRequest{
 		url = "http://localhost:".. proxyPort .."/"..e.."/"..p, 
 		sink = ltn12.sink.table(res)
 	}; 
@@ -616,16 +640,6 @@ local HandleNetwork = {
 	['I'] = function(params) log('I', 'HandleNetwork', 'Received server info: '..params) guihooks.trigger('onBeamMPServerInfo', params) end,
 }
 
-local recvState = {
-	-- 'ready': ready to receive a new packet, data is contained within `data` if any
-	-- 'partial': `partialData` contains data, we're missing `missing` bytes
-	-- 'error': errorneous state
-	state = 'ready',
-	data = "",
-	missing = 0,
-}
-
-
 --- onUpdate is a game eventloop function. It is called each frame by the game engine.
 -- This is the main processing thread of BeamMP in the game
 -- @param dt float
@@ -636,13 +650,14 @@ local function onUpdate(dt)
 		updateUiTimer = updateUiTimer + dt
 	end
 	heartbeatTimer = heartbeatTimer + dt
+	if sendState.size > 0 then flushSend() end
 	--====================================================== DATA RECEIVE ======================================================
 	if launcherConnected then
 		if TCPLauncherSocket ~= nop then
 			while(true) do
 				recvState = MPNetworkHelpers.receive(TCPLauncherSocket, recvState)
 				if recvState.state == 'error' then
-					-- error! :(
+					connectionLost()
 					break
 				end
 				if recvState.state ~= 'ready' then
@@ -686,12 +701,16 @@ local function onUpdate(dt)
 	else
 		if isConnecting then
 			-- socket exists but handshake is still completing; retry heartbeat frequently
-			if reconnectTimer >= 0.25 then
+			connectingFor = connectingFor + dt
+			if connectingFor >= 5 then
+				-- a refused connection never errors on Windows, it only stays "not connected": start over
+				connectionLost()
+			elseif reconnectTimer >= 0.25 then
 				reconnectTimer = 0
 				send('A') -- succeeds once connected, fires onLauncherConnected
 			end
-		elseif reconnectAttempt < 10 and reconnectTimer >= 2 then
-			-- no socket or socket died; create a fresh one
+		elseif reconnectTimer >= (reconnectAttempt < 10 and 2 or 10) then
+			-- no socket or socket died; create a fresh one. Keep trying, less often after the first ten
 			reconnectAttempt = reconnectAttempt + 1
 			reconnectTimer = 0
 			connectToLauncher(true)
