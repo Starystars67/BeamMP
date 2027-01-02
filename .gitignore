@@ -11,3 +11,5 @@ vehicles/unicycle/*.png
 vehicles/unicycle/unicycle_beamling.jbeam
 vehicles/unicycle/main.materials.json
 .vscode
+.github/ci/node_modules
+__pycache__
