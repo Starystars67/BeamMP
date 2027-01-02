@@ -2,7 +2,8 @@
 """Fail only on findings a change adds.
 Usage: ratchet.py HEAD_DIR [BASE_DIR]    (without BASE_DIR every finding counts)
 Tools and configs always come from HEAD_DIR, so a PR that adds a global or a rule applies it to both sides.
-Findings are matched without line numbers, so moving code does not make old findings look new."""
+Findings are matched without line numbers, so moving code does not make old findings look new.
+If LINT_FINDINGS names a file, the results are also written there as JSON for report.py."""
 import collections, json, os, pathlib, re, shutil, subprocess, sys
 
 head = pathlib.Path(sys.argv[1]).resolve()
@@ -48,6 +49,7 @@ def actionlint(tree):
         yield e["filepath"].replace("\\", "/"), e["line"], e["kind"], e["message"]
 
 total = 0
+results = {"checks": {}, "new": []}
 for check in (custom, luacheck, eslint, actionlint):
     old = collections.Counter((p, rule, msg) for p, _, rule, msg in check(base)) if base else collections.Counter()
     now = list(check(head))
@@ -62,4 +64,8 @@ for check in (custom, luacheck, eslint, actionlint):
         print(f"::error file={p},line={max(line, 1)},title={check.__name__} {rule}::{msg}")
         print(f"  {p}:{line}: [{rule}] {msg}")
     total += len(new)
+    results["checks"][check.__name__] = {"total": len(now), "new": len(new)}
+    results["new"] += [{"path": p, "line": line, "rule": rule, "message": msg} for p, line, rule, msg in new]
+if os.environ.get("LINT_FINDINGS"):
+    pathlib.Path(os.environ["LINT_FINDINGS"]).write_text(json.dumps(results), "utf-8")
 sys.exit(1 if total else 0)

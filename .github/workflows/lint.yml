@@ -58,4 +58,21 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/base" "$base"
 
       - name: Lint (new findings only)
+        env:
+          LINT_FINDINGS: ${{ runner.temp }}/findings.json
         run: python3 .github/ci/ratchet.py . "$RUNNER_TEMP/base"
+
+      - name: Write the report
+        if: ${{ !cancelled() }}
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/ci/report.py render "$RUNNER_TEMP/findings.json" >> "$GITHUB_STEP_SUMMARY"
+
+      # lint-report.yml turns this into the comment on the PR.
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        with:
+          name: lint-findings
+          path: ${{ runner.temp }}/findings.json
+          if-no-files-found: ignore
+          retention-days: 7

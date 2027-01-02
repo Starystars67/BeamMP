@@ -1,0 +1,47 @@
+name: Lint report
+
+# Puts the Lint results on the pull request as one comment, updated on each push.
+# It is a separate workflow because a PR from a fork only gets a read-only token. This one can
+# comment, so it never checks out or runs anything from the PR: it uses the default branch's
+# report.py and reads the findings file as untrusted data.
+# GitHub only runs it once this file is on the default branch.
+
+on:
+  workflow_run:
+    workflows: [Lint]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  report:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # download the findings from the Lint run
+      contents: read
+      pull-requests: write # add the comment
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Missing when Lint failed before producing findings; report.py says so.
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: lint-findings
+          path: ${{ runner.temp }}/lint
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Add or update the report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: python3 .github/ci/report.py post "$RUNNER_TEMP/lint/findings.json" "$GITHUB_REPOSITORY"
